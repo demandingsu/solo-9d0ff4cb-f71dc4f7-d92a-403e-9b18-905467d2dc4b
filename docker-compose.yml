@@ -1,0 +1,25 @@
+services:
+  genealogy-api:
+    build: .
+    image: genealogy-reconcile:latest
+    container_name: genealogy-api
+    ports:
+      - "8000:8000"
+    environment:
+      GENEALOGY_DB: /data/genealogy.db
+    volumes:
+      - genealogy-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health').status==200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  genealogy-data:

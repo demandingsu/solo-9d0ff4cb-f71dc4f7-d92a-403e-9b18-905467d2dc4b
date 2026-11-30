@@ -1,0 +1,12 @@
+.git
+.venv
+.pylibs
+__pycache__
+*.pyc
+.pytest_cache
+data
+*.db
+*.db-wal
+*.db-shm
+*.db.lock
+.DS_Store
