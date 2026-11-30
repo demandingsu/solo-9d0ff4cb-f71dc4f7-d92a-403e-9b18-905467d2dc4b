@@ -1,9 +1,16 @@
-"""对运行中的 uvicorn 做端到端 HTTP 冒烟（与应用代码分离，手动运行）。"""
+"""对运行中的 uvicorn 做端到端 HTTP 冒烟（与应用代码分离，手动运行）。
+
+用法：
+    GENEALOGY_DB=/tmp/smoke.db uvicorn app.main:app --port 8000 &
+    python tests/smoke_http.py
+"""
 
 import json
+import os
+import urllib.error
 import urllib.request
 
-BASE = "http://127.0.0.1:8000"
+BASE = os.environ.get("SMOKE_BASE", "http://127.0.0.1:8000")
 
 
 def call(method: str, path: str, payload: dict | None = None) -> tuple[int, object]:
@@ -14,72 +21,88 @@ def call(method: str, path: str, payload: dict | None = None) -> tuple[int, obje
     )
     try:
         with urllib.request.urlopen(req) as resp:
-            return resp.status, json.loads(resp.read().decode())
+            raw = resp.read().decode()
+            ctype = resp.headers.get("Content-Type", "")
+            if "application/json" in ctype:
+                return resp.status, json.loads(raw)
+            return resp.status, raw
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read().decode())
 
 
 def main() -> None:
-    # 人物
-    _, san = call("POST", "/persons", {"name": "张三", "gender": "M"})
-    _, jia = call("POST", "/persons", {"name": "张甲", "gender": "M"})
-    _, yi = call("POST", "/persons", {"name": "张乙", "gender": "M"})
-    _, li = call("POST", "/persons", {"name": "李氏", "gender": "F"})
-    _, wang = call("POST", "/persons", {"name": "王氏", "gender": "F"})
-    ids = dict(san=san["id"], jia=jia["id"], yi=yi["id"], li=li["id"], wang=wang["id"])
-    print("persons:", ids)
-
-    def rec(child, parent, role, src):
-        status, body = call("POST", "/parent-records", {
-            "person_id": ids[child], "parent_id": ids[parent],
-            "role": role, "source_code": src,
-        })
+    def person(name: str, gender: str = "M") -> int:
+        status, body = call("POST", "/persons", {"name": name, "gender": gender})
         assert status == 201, body
         return body["id"]
 
-    r1 = rec("san", "jia", "father", "谱A")
-    r2 = rec("san", "jia", "father", "谱B")
-    r3 = rec("san", "yi", "father", "谱C")
-    r4 = rec("san", "li", "mother", "谱A")
-    r5 = rec("san", "wang", "mother", "谱B")
-    print("records:", [r1, r2, r3, r4, r5])
+    # 两支：A 支 A<-B<-X；C 支 C<-D
+    a = person("支祖A")
+    b = person("B")
+    x = person("X")
+    c = person("支祖C")
+    d = person("D")
+    print("persons:", dict(A=a, B=b, X=x, C=c, D=d))
 
-    status, body = call("GET", "/reconcile")
-    assert status == 200
-    print("reconcile #1:", json.dumps(body, ensure_ascii=False, indent=2))
-    assert body["max_total_score"] == 3
-    assert sorted(body["used_record_ids"]) == sorted([r1, r2, r4]) or \
-        sorted(body["used_record_ids"]) == sorted([r1, r2, r5])
+    for child, father in ((b, a), (x, b), (d, c)):
+        status, body = call("POST", "/birth-fathers",
+                            {"person_id": child, "father_id": father})
+        assert status == 201, body
+    print("birth fathers confirmed; X@50 root =",
+          call("GET", f"/trace?person_id={x}&year=50")[1]["branch_ancestor_id"])
 
-    # 确认低分候选张乙 -> 重算必须保留
-    status, body = call("POST", "/confirmations", {
-        "person_id": ids["san"], "role": "father", "parent_id": ids["yi"],
+    # 补记：X 在 [100,110) 随嗣父 D 入支
+    status, body = call("POST", "/adoptions", {
+        "person_id": x, "adoptive_father_id": d,
+        "start_year": 100, "end_year": 110,
     })
     assert status == 201, body
-    status, body = call("GET", "/reconcile")
-    father_edge = next(e for e in body["best_tree"] if e["slot"][1] == "father")
-    assert father_edge["parent_id"] == ids["yi"] and father_edge["confirmed"]
-    assert body["max_total_score"] == 2
-    print("reconcile #2 (confirmed 张乙): score =", body["max_total_score"])
+    aid = body["adoption"]["id"]
+    print("adoption created:", body["adoption"])
+    print("branch changes:", json.dumps(body["changed_persons"], ensure_ascii=False))
+    assert body["changed_persons"][0]["old_branch_ancestor_id"] == a
+    assert body["changed_persons"][0]["new_branch_ancestor_id"] == c
 
-    # 冲突确认 -> 409，原确认照旧
-    status, body = call("POST", "/confirmations", {
-        "person_id": ids["san"], "role": "father", "parent_id": ids["jia"],
-    })
+    # 半开边界：100 算入、110 不算
+    assert call("GET", f"/trace?person_id={x}&year=100")[1]["branch_ancestor_id"] == c
+    assert call("GET", f"/trace?person_id={x}&year=110")[1]["branch_ancestor_id"] == a
+
+    # 重叠 409；端点相接 201
+    status, body = call("POST", "/adoptions", {
+        "person_id": x, "adoptive_father_id": d,
+        "start_year": 105, "end_year": 108})
     assert status == 409, body
-    print("conflicting confirm rejected:", body["detail"])
-    status, body = call("GET", "/reconcile")
-    assert body["confirmed_edges"][0]["parent_id"] == ids["yi"]
+    print("overlap rejected:", body["detail"][:40], "...")
+    status, _ = call("POST", "/adoptions", {
+        "person_id": x, "adoptive_father_id": d,
+        "start_year": 110, "end_year": 120})
+    assert status == 201
 
-    # 上限：第三候选 409
-    _, bing = call("POST", "/persons", {"name": "张丙", "gender": "M"})
-    status, body = call("POST", "/parent-records", {
-        "person_id": ids["san"], "parent_id": bing["id"],
-        "role": "father", "source_code": "谱D",
-    })
+    # 更正：把首条扩成 [95,110)，新增两段变化
+    status, body = call("PATCH", f"/adoptions/{aid}",
+                        {"start_year": 95, "end_year": 110})
+    assert status == 200, body
+    print("after correction ranges:",
+          body["changed_persons"][0]["year_ranges"])
+
+    # 条件成环：让 B 入嗣到 X（X 生父链指向 B），任一年成环 -> 409 整次退回
+    status, body = call("POST", "/adoptions", {
+        "person_id": b, "adoptive_father_id": x,
+        "start_year": 300, "end_year": 310})
     assert status == 409, body
-    print("third candidate rejected:", body["detail"])
+    print("conditional cycle rejected:", body["detail"][:40], "...")
 
+    # 撤销：支祖恢复
+    status, body = call("DELETE", f"/adoptions/{aid}")
+    assert status == 200
+    print("revoke changes:", json.dumps(body["changed_persons"], ensure_ascii=False))
+    assert call("GET", f"/trace?person_id={x}&year=100")[1]["branch_ancestor_id"] == a
+
+    status, body = call("GET", "/openapi.json")
+    paths = body["paths"]
+    print("docs status:", call("GET", "/docs")[0])
+    print("openapi routes:", len(paths), "->", sorted(paths))
+    assert call("GET", "/docs")[0] == 200
     print("SMOKE OK")
 
 

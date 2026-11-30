@@ -1,10 +1,10 @@
 """SQLite 连接、建表与全局写锁。
 
-写串行化策略：
+写串行化策略（补记/更正/撤销/生父确认两类提交并发时同样生效）：
 - 进程内用 ``threading.RLock`` 串行化所有写事务（FastAPI 的同步端点在线程池执行）；
 - 再用一个基于文件锁（``fcntl.flock``）的跨进程锁，保证多 worker / 多容器
-  挂载同一数据卷时，"校验 -> 写入" 仍然是原子的。
-- SQLite 开启 WAL，允许写入时并发读取。
+  挂载同一数据卷时，"校验 -> 写入" 仍然是原子的；
+- 事务一律 ``BEGIN IMMEDIATE``，配合 SQLite WAL，读写互不阻塞、写写排队。
 """
 
 from __future__ import annotations
@@ -23,10 +23,6 @@ try:  # 文件锁仅在 POSIX 上可用；Windows 开发环境下降级为仅线
 except ImportError:  # pragma: no cover
     _HAS_FLOCK = False
 
-# 全谱槽位上限：最多 12 处（每处 = 某人的生父位或生母位），每处最多 2 个候选
-MAX_SLOTS = 12
-MAX_CANDIDATES_PER_SLOT = 2
-
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -38,30 +34,31 @@ CREATE TABLE IF NOT EXISTS person (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE IF NOT EXISTS parent_record (
-    id          INTEGER PRIMARY KEY,
-    person_id   INTEGER NOT NULL REFERENCES person(id),
-    parent_id   INTEGER NOT NULL REFERENCES person(id),
-    role        TEXT NOT NULL CHECK (role IN ('father', 'mother')),
-    source_code TEXT NOT NULL,
-    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE (person_id, parent_id, role, source_code)
+-- 已确认的生父（每人至多一条）。入嗣期间沿嗣父走，其余年份沿此表走。
+CREATE TABLE IF NOT EXISTS birth_father (
+    id                INTEGER PRIMARY KEY,
+    person_id         INTEGER NOT NULL UNIQUE REFERENCES person(id),
+    father_id         INTEGER NOT NULL REFERENCES person(id),
+    confirmed_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE IF NOT EXISTS confirmation (
-    id               INTEGER PRIMARY KEY,
-    person_id        INTEGER NOT NULL REFERENCES person(id),
-    role             TEXT NOT NULL CHECK (role IN ('father', 'mother')),
-    parent_id        INTEGER NOT NULL REFERENCES person(id),
-    source_record_id INTEGER NOT NULL REFERENCES parent_record(id),
-    confirmed_at     TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE (person_id, role)
+-- 入嗣记载：person 在 [start_year, end_year) 内随嗣父 adoptive_father_id 入支。
+-- 同一人的入嗣时段互不重叠（应用层校验，半开区间）。
+CREATE TABLE IF NOT EXISTS adoption (
+    id                 INTEGER PRIMARY KEY,
+    person_id          INTEGER NOT NULL REFERENCES person(id),
+    adoptive_father_id INTEGER NOT NULL REFERENCES person(id),
+    start_year         INTEGER NOT NULL,
+    end_year           INTEGER NOT NULL,
+    note               TEXT NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+    CHECK (start_year < end_year)
 );
 
-CREATE INDEX IF NOT EXISTS idx_parent_record_slot
-    ON parent_record(person_id, role);
-CREATE INDEX IF NOT EXISTS idx_confirmation_slot
-    ON confirmation(person_id, role);
+CREATE INDEX IF NOT EXISTS idx_adoption_person
+    ON adoption(person_id, start_year, end_year);
+CREATE INDEX IF NOT EXISTS idx_birth_father_person
+    ON birth_father(person_id);
 """
 
 

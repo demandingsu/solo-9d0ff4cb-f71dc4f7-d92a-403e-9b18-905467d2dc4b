@@ -22,8 +22,7 @@ from app.main import app  # noqa: E402
 
 @pytest.fixture()
 def tmp_db(tmp_path: Path) -> database.Database:
-    db = database.configure(tmp_path / "test.db")
-    return db
+    return database.configure(tmp_path / "test.db")
 
 
 @pytest.fixture()
@@ -34,7 +33,7 @@ def client(tmp_db: database.Database) -> TestClient:
 
 @pytest.fixture()
 def make_person(client: TestClient):
-    def _make(name: str, gender: str) -> int:
+    def _make(name: str, gender: str = "M") -> int:
         r = client.post("/persons", json={"name": name, "gender": gender})
         assert r.status_code == 201, r.text
         return r.json()["id"]
@@ -43,18 +42,12 @@ def make_person(client: TestClient):
 
 
 @pytest.fixture()
-def add_record(client: TestClient):
-    def _add(person_id: int, parent_id: int, role: str, source_code: str):
+def confirm_father(client: TestClient):
+    def _confirm(person_id: int, father_id: int):
         r = client.post(
-            "/parent-records",
-            json={
-                "person_id": person_id,
-                "parent_id": parent_id,
-                "role": role,
-                "source_code": source_code,
-            },
+            "/birth-fathers", json={"person_id": person_id, "father_id": father_id}
         )
-        assert r.status_code in (201,), r.text
+        assert r.status_code == 201, r.text
         return r.json()
 
-    return _add
+    return _confirm

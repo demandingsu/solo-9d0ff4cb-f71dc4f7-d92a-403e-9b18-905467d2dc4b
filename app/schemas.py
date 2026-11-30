@@ -1,19 +1,30 @@
-"""请求 / 响应 Pydantic 模型。"""
+"""请求 / 响应 Pydantic 模型。
+
+年份一律为整数，时段统一采用半开区间 ``[start_year, end_year)``：
+起年算在内，止年不算。
+"""
 
 from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-Role = Literal["father", "mother"]
 Gender = Literal["M", "F"]
 
 
 # ---- 人物 ----------------------------------------------------------------
 class PersonCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100, examples=["张三"])
-    gender: Gender = Field(description="M=男, F=女")
+    gender: Gender = Field(description="M=男, F=女（嗣父/生父均须为男性）")
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("name 不能为空")
+        return v
 
 
 class Person(BaseModel):
@@ -22,74 +33,98 @@ class Person(BaseModel):
     gender: Gender
 
 
-# ---- 父母来源记载 --------------------------------------------------------
-class ParentRecordCreate(BaseModel):
-    person_id: int = Field(description="子女（被记载人）ID")
-    parent_id: int = Field(description="候选父/母 ID")
-    role: Role = Field(description="father=生父位, mother=生母位，分开录入")
-    source_code: str = Field(min_length=1, max_length=100, description="来源编号，如 谱A/档案号")
+# ---- 入嗣记载 ------------------------------------------------------------
+class AdoptionCreate(BaseModel):
+    person_id: int = Field(description="入嗣者（随嗣父入支的人）ID")
+    adoptive_father_id: int = Field(description="嗣父 ID，必须为已存在的男性人物")
+    start_year: int = Field(description="入嗣起年（含），半开区间左端")
+    end_year: int = Field(description="入嗣止年（不含），半开区间右端")
+    note: str = Field(default="", max_length=200, description="备注，可空")
 
-    @field_validator("source_code")
-    @classmethod
-    def _strip_source(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("source_code 不能为空")
-        return v
+    @model_validator(mode="after")
+    def _check_span(self) -> "AdoptionCreate":
+        if self.start_year >= self.end_year:
+            raise ValueError("起年必须早于止年（[start_year, end_year)，止年不算）")
+        return self
 
 
-class ParentRecord(BaseModel):
+class AdoptionUpdate(BaseModel):
+    """更正入嗣记载：任一字段缺省则沿用原值。"""
+
+    adoptive_father_id: Optional[int] = Field(default=None, description="新嗣父 ID")
+    start_year: Optional[int] = Field(default=None, description="新起年（含）")
+    end_year: Optional[int] = Field(default=None, description="新止年（不含）")
+    note: Optional[str] = Field(default=None, max_length=200, description="新备注")
+
+    @model_validator(mode="after")
+    def _check_span(self) -> "AdoptionUpdate":
+        start = self.start_year
+        end = self.end_year
+        if start is not None and end is not None and start >= end:
+            raise ValueError("起年必须早于止年（[start_year, end_year)，止年不算）")
+        return self
+
+
+class Adoption(BaseModel):
     id: int
     person_id: int
-    parent_id: int
-    role: Role
-    source_code: str
+    adoptive_father_id: int
+    start_year: int
+    end_year: int
+    note: str
 
 
-# ---- 编辑确认 ------------------------------------------------------------
-class ConfirmationCreate(BaseModel):
-    person_id: int = Field(description="子女 ID")
-    role: Role
-    parent_id: int = Field(description="要确认的父/母 ID（必须已有来源记载）")
+# ---- 生父确认 ------------------------------------------------------------
+class BirthFatherCreate(BaseModel):
+    person_id: int = Field(description="被记载人 ID")
+    father_id: int = Field(description="生父 ID，必须为已存在的男性人物")
 
 
-class Confirmation(BaseModel):
+class BirthFather(BaseModel):
     id: int
     person_id: int
-    role: Role
-    parent_id: int
-    source_record_id: int
+    father_id: int
 
 
-# ---- 核谱结果 ------------------------------------------------------------
-class UsedRecord(BaseModel):
-    slot: tuple[int, Role] = Field(description="槽位：(子女ID, 角色)")
-    parent_id: int
-    record_ids: list[int] = Field(description="该边保留的全部来源记载 ID")
-    source_codes: list[str]
-    score: int = Field(description="支持该边的来源记载条数")
-    confirmed: bool
-
-
-class TieAlternative(BaseModel):
-    slot: tuple[int, Role]
-    options: list[int] = Field(description="并列最优解在该槽位出现过的 parent_id")
-    can_leave_empty: bool = Field(description="并列最优解中是否存在该槽位留空的情况")
-
-
-class ReconcileResult(BaseModel):
-    feasible: bool = Field(description="是否存在合法谱（含已确认项的约束）")
-    max_total_score: int = Field(description="保留来源记载总条数（目标值）")
-    retained_record_count: int
-    best_tree: list[UsedRecord] = Field(description="一张保留来源记录最多的谱")
-    used_record_ids: list[int] = Field(description="该谱实际使用的全部来源记载 ID")
-    tie_slots: list[TieAlternative] = Field(
-        description="并列最优谱存在分歧的槽位及可能人选"
+# ---- 支祖推溯 ------------------------------------------------------------
+class TraceResult(BaseModel):
+    person_id: int
+    year: int
+    branch_ancestor_id: int = Field(
+        description="逐代上溯到的最后一人，即该年的支祖；无父系记载时为其本人"
     )
-    confirmed_edges: list[UsedRecord] = Field(description="重算时被强制保留的已确认项")
-    slot_count: int = Field(description="全谱当前槽位总数（上限 12）")
-    max_slots: int
-    max_candidates_per_slot: int
+    path: list[int] = Field(description="上溯链（含本人，末位即支祖）")
+    has_cycle: bool = Field(description="该年父系关系是否成环（正常写入下恒为 false）")
+
+
+class BranchChange(BaseModel):
+    person_id: int = Field(description="支祖发生变化的人")
+    old_branch_ancestor_id: int = Field(description="变更前支祖")
+    new_branch_ancestor_id: int = Field(description="变更后支祖")
+    year_ranges: list[list[Optional[int]]] = Field(
+        description=(
+            "同一变化连续发生的年份段，每段为半开 [起, 止)，已合并相邻段；"
+            "端点为 null 表示向过去/未来无限延伸（如无任何入嗣边界时）"
+        )
+    )
+
+
+class MutationResult(BaseModel):
+    action: Literal["adoption_create", "adoption_update", "adoption_revoke",
+                    "birth_father_confirm", "birth_father_revoke"]
+    affected_span: list[Optional[int]] = Field(
+        description="本次比对覆盖的年份范围 [起, 止)（半开）；null 端点表示无限"
+    )
+    adoption: Optional[Adoption] = Field(
+        default=None, description="涉及的入嗣记载（生父确认/撤销时为空）"
+    )
+    birth_father: Optional[BirthFather] = Field(
+        default=None, description="涉及的生父确认（入嗣操作/撤销时为空）"
+    )
+    changed_persons: list[BranchChange] = Field(
+        default_factory=list,
+        description="支祖有变的人：变更前后支祖及同一变化连续发生的年份段",
+    )
 
 
 class ErrorBody(BaseModel):

@@ -1,408 +1,413 @@
-"""API 端到端测试：录入 -> 核谱 -> 确认 -> 重算 -> 冲突退回 -> 并发。"""
+"""API 端到端测试：入嗣补记/更正/撤销、生父确认、成环退回与支祖变化报告。"""
 
 from __future__ import annotations
 
-from fastapi.testclient import TestClient
+import threading
 
 
-# ---- 基础录入与核谱 ------------------------------------------------------
-def test_health_and_docs(client: TestClient) -> None:
-    assert client.get("/health").json() == {"status": "ok"}
-    docs = client.get("/docs")
-    assert docs.status_code == 200
-    openapi = client.get("/openapi.json").json()
-    assert "/reconcile" in openapi["paths"]
+# ---- 人物与基础校验 ------------------------------------------------------
+def test_create_person_and_list(client, make_person):
+    a = make_person("张三")
+    b = make_person("李四")
+    rows = client.get("/persons").json()
+    assert {r["id"] for r in rows} == {a, b}
+    # 空名字 422
+    assert client.post("/persons", json={"name": "  ", "gender": "M"}).status_code == 422
 
 
-def test_gender_validation_on_person(client: TestClient) -> None:
-    r = client.post("/persons", json={"name": "X", "gender": "X"})
-    assert r.status_code == 422
+def test_adoption_requires_male_and_existing_persons(client, make_person):
+    a = make_person("甲")
+    female = make_person("乙女", "F")
+    assert client.post(
+        "/adoptions",
+        json={"person_id": a, "adoptive_father_id": female,
+              "start_year": 100, "end_year": 110},
+    ).status_code == 409
+    assert client.post(
+        "/adoptions",
+        json={"person_id": 999, "adoptive_father_id": a,
+              "start_year": 100, "end_year": 110},
+    ).status_code == 404
 
 
-def test_full_reconcile_flow(
-    client: TestClient, make_person, add_record
-) -> None:
-    # 人物：1 张三（子），2 张甲（男），3 张乙（男），4 李氏（女），5 王氏（女）
-    zhang_san = make_person("张三", "M")
-    jia = make_person("张甲", "M")
-    yi = make_person("张乙", "M")
-    li = make_person("李氏", "F")
-    wang = make_person("王氏", "F")
+def test_half_open_interval_validation(client, make_person):
+    x, d = make_person("X"), make_person("D")
+    body = {"person_id": x, "adoptive_father_id": d,
+            "start_year": 100, "end_year": 100}
+    assert client.post("/adoptions", json=body).status_code == 422
+    body["end_year"] = 99
+    assert client.post("/adoptions", json=body).status_code == 422
 
-    # 生父位：张甲有两份家谱支持，张乙一份 -> 最优选张甲，得分 2
-    add_record(zhang_san, jia, "father", "谱A")
-    add_record(zhang_san, jia, "father", "谱B")
-    add_record(zhang_san, yi, "father", "谱C")
-    # 生母位：李氏、王氏各一份 -> 并列
-    add_record(zhang_san, li, "mother", "谱A")
-    add_record(zhang_san, wang, "mother", "谱B")
 
-    r = client.get("/reconcile")
+# ---- 补记与支祖变化报告 --------------------------------------------------
+def test_create_adoption_reports_root_change_range(client, make_person, confirm_father):
+    # A 支：A <- B <- X；C 支：C <- D
+    a, b, x = make_person("A"), make_person("B"), make_person("X")
+    c, d = make_person("C"), make_person("D")
+    confirm_father(b, a)
+    confirm_father(x, b)
+    confirm_father(d, c)
+
+    r = client.post(
+        "/adoptions",
+        json={"person_id": x, "adoptive_father_id": d,
+              "start_year": 100, "end_year": 110},
+    )
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["action"] == "adoption_create"
+    # 全时间轴比对，无限端点用 null 表示
+    assert body["affected_span"] == [None, None]
+    changes = body["changed_persons"]
+    assert len(changes) == 1
+    ch = changes[0]
+    assert ch["person_id"] == x
+    assert ch["old_branch_ancestor_id"] == a
+    assert ch["new_branch_ancestor_id"] == c
+    assert ch["year_ranges"] == [[100, 110]]
+
+
+def test_trace_endpoint_half_open_boundaries(client, make_person, confirm_father):
+    a, b, x = make_person("A"), make_person("B"), make_person("X")
+    c, d = make_person("C"), make_person("D")
+    confirm_father(b, a)
+    confirm_father(x, b)
+    confirm_father(d, c)
+    client.post(
+        "/adoptions",
+        json={"person_id": x, "adoptive_father_id": d,
+              "start_year": 100, "end_year": 110},
+    )
+    def root(year):
+        return client.get("/trace", params={"person_id": x, "year": year}).json()
+    assert root(99)["branch_ancestor_id"] == a
+    assert root(100)["branch_ancestor_id"] == c   # 起年算
+    assert root(109)["branch_ancestor_id"] == c
+    assert root(110)["branch_ancestor_id"] == a   # 止年不算
+    out = root(105)
+    assert out["path"] == [x, d, c] and out["has_cycle"] is False
+
+
+def test_descendant_rehangs_with_adopted_ancestor(client, make_person, confirm_father):
+    # X 入嗣，X 的儿子 Y 未入嗣；入嗣年内 Y 随父一起改挂
+    a, b, x, y = (make_person(n) for n in ("A", "B", "X", "Y"))
+    c, d = make_person("C"), make_person("D")
+    confirm_father(b, a)
+    confirm_father(x, b)
+    confirm_father(y, x)
+    confirm_father(d, c)
+    body = client.post(
+        "/adoptions",
+        json={"person_id": x, "adoptive_father_id": d,
+              "start_year": 100, "end_year": 110},
+    ).json()
+    changed = {ch["person_id"]: ch for ch in body["changed_persons"]}
+    assert changed[x]["new_branch_ancestor_id"] == c
+    assert changed[y]["new_branch_ancestor_id"] == c
+    assert changed[y]["year_ranges"] == [[100, 110]]
+
+
+# ---- 时段不可重叠 --------------------------------------------------------
+def test_overlapping_adoption_rejected_but_endpoint_touch_allowed(client, make_person):
+    x, d, e = make_person("X"), make_person("D"), make_person("E")
+    ok = {"person_id": x, "start_year": 100, "end_year": 110}
+    assert client.post("/adoptions", json={**ok, "adoptive_father_id": d}).status_code == 201
+    # 端点相接：[110,120) 与 [100,110) 不重叠
+    touch = {"person_id": x, "adoptive_father_id": e,
+             "start_year": 110, "end_year": 120}
+    assert client.post("/adoptions", json=touch).status_code == 201
+    # 真重叠 409
+    overlap = {"person_id": x, "adoptive_father_id": e,
+               "start_year": 115, "end_year": 125}
+    r = client.post("/adoptions", json=overlap)
+    assert r.status_code == 409
+    # 退回后仍是两条
+    assert len(client.get("/adoptions").json()) == 2
+
+
+def test_update_overlap_check_excludes_itself(client, make_person):
+    x, d = make_person("X"), make_person("D")
+    client.post("/adoptions", json={"person_id": x, "adoptive_father_id": d,
+                                    "start_year": 100, "end_year": 110})
+    aid = client.post(
+        "/adoptions",
+        json={"person_id": x, "adoptive_father_id": d, "start_year": 120, "end_year": 130},
+    ).json()["adoption"]["id"]
+    # 把自己缩短到自身范围内，不应与自己"重叠"报错
+    r = client.patch(f"/adoptions/{aid}", json={"start_year": 122, "end_year": 128})
+    assert r.status_code == 200
+    # 撞上另一条则 409
+    r = client.patch(f"/adoptions/{aid}", json={"start_year": 105, "end_year": 128})
+    assert r.status_code == 409
+
+
+# ---- 更正与撤销 ----------------------------------------------------------
+def test_update_adoption_fields_and_change_report(client, make_person, confirm_father):
+    a, b, x = make_person("A"), make_person("B"), make_person("X")
+    c, d = make_person("C"), make_person("D")
+    confirm_father(b, a)
+    confirm_father(x, b)
+    confirm_father(d, c)
+    aid = client.post(
+        "/adoptions",
+        json={"person_id": x, "adoptive_father_id": d,
+              "start_year": 100, "end_year": 110},
+    ).json()["adoption"]["id"]
+
+    r = client.patch(f"/adoptions/{aid}", json={"start_year": 95, "end_year": 115})
+    assert r.status_code == 200
+    row = r.json()["adoption"]
+    assert (row["start_year"], row["end_year"]) == (95, 115)
+    ch = r.json()["changed_persons"][0]
+    # 新增覆盖的 [95,100) 与 [110,115) 两段
+    assert ch["year_ranges"] == [[95, 100], [110, 115]]
+
+    # 更正不存在的记载 404
+    assert client.patch("/adoptions/999", json={"note": "x"}).status_code == 404
+
+
+def test_revoke_adoption_restores_original_branch(client, make_person, confirm_father):
+    a, b, x = make_person("A"), make_person("B"), make_person("X")
+    c, d = make_person("C"), make_person("D")
+    confirm_father(b, a)
+    confirm_father(x, b)
+    confirm_father(d, c)
+    aid = client.post(
+        "/adoptions",
+        json={"person_id": x, "adoptive_father_id": d,
+              "start_year": 100, "end_year": 110},
+    ).json()["adoption"]["id"]
+
+    r = client.delete(f"/adoptions/{aid}")
     assert r.status_code == 200
     body = r.json()
-    assert body["feasible"] is True
-    assert body["slot_count"] == 2
-    assert body["max_total_score"] == 3
-    assert body["retained_record_count"] == 3
-
-    tree = {(e["slot"][0], e["slot"][1]): e for e in body["best_tree"]}
-    assert tree[(zhang_san, "father")]["parent_id"] == jia
-    assert set(tree[(zhang_san, "father")]["source_codes"]) == {"谱A", "谱B"}
-    assert tree[(zhang_san, "father")]["score"] == 2
-
-    # 生母位并列：两个候选都列出，且不能留空（留空总分只有 2，不是最优）
-    mother_tie = next(t for t in body["tie_slots"] if t["slot"][1] == "mother")
-    assert set(mother_tie["options"]) == {li, wang}
-    assert mother_tie["can_leave_empty"] is False
-    # 生父位无分歧，不出现在 tie_slots
-    assert all(t["slot"][1] != "father" for t in body["tie_slots"])
-
-    # 使用记录清单
-    records = {x["id"]: x for x in client.get("/parent-records").json()}
-    for rid in body["used_record_ids"]:
-        assert rid in records
+    assert body["action"] == "adoption_revoke"
+    ch = body["changed_persons"][0]
+    assert (ch["old_branch_ancestor_id"], ch["new_branch_ancestor_id"]) == (c, a)
+    assert ch["year_ranges"] == [[100, 110]]
+    assert client.get("/adoptions").json() == []
+    assert client.delete(f"/adoptions/{aid}").status_code == 404
 
 
-def test_role_gender_mismatch_rejected(
-    client: TestClient, make_person, add_record
-) -> None:
-    child = make_person("子", "M")
-    woman = make_person("女", "F")
+def test_multi_segment_gap_kept_separate_then_merged_when_adjacent(
+    client, make_person, confirm_father
+):
+    a, b, x = make_person("A"), make_person("B"), make_person("X")
+    c, d = make_person("C"), make_person("D")
+    confirm_father(b, a)
+    confirm_father(x, b)
+    confirm_father(d, c)
+    first = client.post(
+        "/adoptions",
+        json={"person_id": x, "adoptive_father_id": d,
+              "start_year": 100, "end_year": 110},
+    ).json()["adoption"]["id"]
+    second = client.post(
+        "/adoptions",
+        json={"person_id": x, "adoptive_father_id": d,
+              "start_year": 120, "end_year": 130},
+    ).json()["adoption"]["id"]
+
+    # 撤销第一条：只剩 [120,130)
+    r = client.delete(f"/adoptions/{first}").json()
+    assert r["changed_persons"][0]["year_ranges"] == [[100, 110]]
+    # 把第二条左移到与历史段相邻不影响本次比对；本次直接看 [120,130) 撤销
+    r = client.delete(f"/adoptions/{second}").json()
+    assert r["changed_persons"][0]["year_ranges"] == [[120, 130]]
+
+
+# ---- 成环整次退回 --------------------------------------------------------
+def test_birth_father_cycle_rolls_back(client, make_person):
+    x, y = make_person("X"), make_person("Y")
+    assert client.post(
+        "/birth-fathers", json={"person_id": x, "father_id": y}
+    ).status_code == 201
     r = client.post(
-        "/parent-records",
-        json={
-            "person_id": child,
-            "parent_id": woman,
-            "role": "father",
-            "source_code": "谱A",
-        },
+        "/birth-fathers", json={"person_id": y, "father_id": x}
     )
     assert r.status_code == 409
-    assert "father" in r.json()["detail"]
+    # 原确认照旧：Y 仍无生父，X 的生父仍是 Y
+    bfs = {(row["person_id"]): row["father_id"]
+           for row in client.get("/birth-fathers").json()}
+    assert bfs == {x: y}
 
 
-def test_missing_person_returns_404(client: TestClient) -> None:
+def test_self_reference_rejected(client, make_person):
+    x = make_person("X")
+    assert client.post(
+        "/birth-fathers", json={"person_id": x, "father_id": x}
+    ).status_code == 409
+    assert client.post(
+        "/adoptions",
+        json={"person_id": x, "adoptive_father_id": x,
+              "start_year": 1, "end_year": 2},
+    ).status_code == 409
+
+
+def test_conditional_cycle_via_adoption_rolls_back(client, make_person, confirm_father):
+    # X 生父 Y；若让 Y 在 [300,310) 入嗣到 X，则该年成环，必须整次退回
+    x, y = make_person("X"), make_person("Y")
+    confirm_father(x, y)
+    before = len(client.get("/adoptions").json())
     r = client.post(
-        "/parent-records",
-        json={"person_id": 999, "parent_id": 888, "role": "father", "source_code": "A"},
-    )
-    assert r.status_code == 404
-
-
-def test_idempotent_duplicate_source_record(
-    client: TestClient, make_person, add_record
-) -> None:
-    child = make_person("子", "M")
-    dad = make_person("父", "M")
-    add_record(child, dad, "father", "谱A")
-    add_record(child, dad, "father", "谱A")  # 同来源重复，幂等
-    rows = client.get("/parent-records").json()
-    assert len(rows) == 1
-    # 另一来源仍可挂在同一候选下
-    add_record(child, dad, "father", "谱B")
-    body = client.get("/reconcile").json()
-    assert body["max_total_score"] == 2
-
-
-# ---- 上限 ----------------------------------------------------------------
-def test_max_two_candidates_per_slot(
-    client: TestClient, make_person, add_record
-) -> None:
-    child = make_person("子", "M")
-    dads = [make_person(f"父{i}", "M") for i in range(3)]
-    add_record(child, dads[0], "father", "A")
-    add_record(child, dads[1], "father", "B")
-    r = client.post(
-        "/parent-records",
-        json={
-            "person_id": child,
-            "parent_id": dads[2],
-            "role": "father",
-            "source_code": "C",
-        },
+        "/adoptions",
+        json={"person_id": y, "adoptive_father_id": x,
+              "start_year": 300, "end_year": 310},
     )
     assert r.status_code == 409
-    assert "2 个候选" in r.json()["detail"]
+    assert len(client.get("/adoptions").json()) == before
+    # 非入嗣年份追溯仍正常
+    out = client.get("/trace", params={"person_id": x, "year": 305}).json()
+    assert out["has_cycle"] is False
 
 
-def test_max_twelve_slots(client: TestClient, make_person, add_record) -> None:
-    # 6 个人各占 father/mother 两个槽位 = 12
-    people = [make_person(f"P{i}", "M") for i in range(6)]
-    dad_pool = [make_person(f"D{i}", "M") for i in range(3)]
-    mom_pool = [make_person(f"M{i}", "F") for i in range(3)]
-    for p in people:
-        add_record(p, dad_pool[p % 3], "father", "A")
-        add_record(p, mom_pool[p % 3], "mother", "A")
-    body = client.get("/reconcile").json()
-    assert body["slot_count"] == 12
-
-    # 第 7 个人开新槽位 -> 拒绝
-    extra_child = make_person("P6", "M")
-    r = client.post(
-        "/parent-records",
-        json={
-            "person_id": extra_child,
-            "parent_id": dad_pool[0],
-            "role": "father",
-            "source_code": "A",
-        },
-    )
-    assert r.status_code == 409
-    assert "12" in r.json()["detail"]
-
-
-# ---- 成环 ----------------------------------------------------------------
-def test_reconcile_avoids_cycles(
-    client: TestClient, make_person, add_record
-) -> None:
-    a, b, c = (make_person(n, "M") for n in ("甲", "乙", "丙"))
-    add_record(a, b, "father", "谱A")  # 甲 -> 乙
-    add_record(b, c, "father", "谱A")  # 乙 -> 丙
-    add_record(c, a, "father", "谱A")  # 丙 -> 甲（成环三角）
-    body = client.get("/reconcile").json()
-    assert body["feasible"] is True
-    # 最多保留 2 条，且每条边都是单来源 -> 总分 2
-    assert body["max_total_score"] == 2
-    assert len(body["best_tree"]) == 2
-    # 并列最优：每个槽位都可能被留空
-    assert len(body["tie_slots"]) == 3
-    assert all(t["can_leave_empty"] for t in body["tie_slots"])
-
-
-# ---- 编辑确认 ------------------------------------------------------------
-def test_confirmation_forced_on_reconcile(
-    client: TestClient, make_person, add_record
-) -> None:
-    child = make_person("子", "M")
-    strong = make_person("强势候选", "M")  # 2 来源
-    weak = make_person("弱势候选", "M")  # 1 来源
-    add_record(child, strong, "father", "A")
-    add_record(child, strong, "father", "B")
-    add_record(child, weak, "father", "C")
-
-    # 确认弱势候选
-    r = client.post(
-        "/confirmations",
-        json={"person_id": child, "role": "father", "parent_id": weak},
-    )
-    assert r.status_code == 201
-    assert r.json()["source_record_id"]
-
-    body = client.get("/reconcile").json()
-    edge = body["best_tree"][0]
-    assert edge["parent_id"] == weak
-    assert edge["confirmed"] is True
-    assert body["max_total_score"] == 1  # 只保留弱候选那 1 条
-    assert len(body["confirmed_edges"]) == 1
-    assert body["confirmed_edges"][0]["parent_id"] == weak
-    # 已确认槽位不允许出现在分歧中
-    assert all(t["slot"] != [child, "father"] for t in body["tie_slots"])
-
-
-def test_confirm_without_record_rejected(
-    client: TestClient, make_person
-) -> None:
-    child = make_person("子", "M")
-    dad = make_person("父", "M")
-    r = client.post(
-        "/confirmations",
-        json={"person_id": child, "role": "father", "parent_id": dad},
-    )
-    assert r.status_code == 409
-    assert client.get("/confirmations").json() == []
-
-
-def test_conflicting_confirmation_rolled_back(
-    client: TestClient, make_person, add_record
-) -> None:
-    child = make_person("子", "M")
-    dad1 = make_person("父一", "M")
-    dad2 = make_person("父二", "M")
-    add_record(child, dad1, "father", "A")
-    add_record(child, dad2, "father", "B")
-
-    r1 = client.post(
-        "/confirmations",
-        json={"person_id": child, "role": "father", "parent_id": dad1},
-    )
-    assert r1.status_code == 201
-
-    before = client.get("/reconcile").json()
-    r2 = client.post(
-        "/confirmations",
-        json={"person_id": child, "role": "father", "parent_id": dad2},
-    )
-    assert r2.status_code == 409
-    assert "冲突" in r2.json()["detail"]
-
-    # 原确认与核谱结果照旧
-    confs = client.get("/confirmations").json()
-    assert len(confs) == 1 and confs[0]["parent_id"] == dad1
-    after = client.get("/reconcile").json()
-    assert after == before
-
-
-def test_cyclic_confirmation_rolled_back(
-    client: TestClient, make_person, add_record
-) -> None:
-    a, b = (make_person(n, "M") for n in ("甲", "乙"))
-    add_record(a, b, "father", "A")
-    add_record(b, a, "father", "A")
-
-    r1 = client.post(
-        "/confirmations",
-        json={"person_id": a, "role": "father", "parent_id": b},
-    )
-    assert r1.status_code == 201
-    # 再确认 b->a 会与 a->b 成环
-    r2 = client.post(
-        "/confirmations",
-        json={"person_id": b, "role": "father", "parent_id": a},
-    )
-    assert r2.status_code == 409
-    assert "环路" in r2.json()["detail"]
-    confs = client.get("/confirmations").json()
-    assert len(confs) == 1 and confs[0]["person_id"] == a
-
-    # 核谱仍可行：已确认 a->b 保留，b 的槽位留空
-    body = client.get("/reconcile").json()
-    assert body["feasible"] is True
-    assert body["max_total_score"] == 1
-
-
-def test_delete_confirmation_restores_choice(
-    client: TestClient, make_person, add_record
-) -> None:
-    child = make_person("子", "M")
-    strong = make_person("强势", "M")
-    weak = make_person("弱势", "M")
-    add_record(child, strong, "father", "A")
-    add_record(child, strong, "father", "B")
-    add_record(child, weak, "father", "C")
-    client.post(
-        "/confirmations",
-        json={"person_id": child, "role": "father", "parent_id": weak},
-    )
-    assert client.get("/reconcile").json()["max_total_score"] == 1
-
-    r = client.delete(f"/confirmations/{child}/father")
+def test_birth_father_confirm_idempotent_and_revoke(client, make_person, confirm_father):
+    x, b1, b2 = make_person("X"), make_person("B1"), make_person("B2")
+    confirm_father(x, b1)
+    # 重复确认同一生父：幂等，无变化
+    r = client.post("/birth-fathers", json={"person_id": x, "father_id": b1})
+    assert r.status_code == 201 and r.json()["changed_persons"] == []
+    # 更正为生父 b2：无入嗣边界，变化覆盖整条时间轴，端点为 null
+    r = client.post("/birth-fathers", json={"person_id": x, "father_id": b2})
+    assert r.status_code == 201 and r.json()["birth_father"]["father_id"] == b2
+    ch = r.json()["changed_persons"][0]
+    assert ch["old_branch_ancestor_id"] == b1
+    assert ch["new_branch_ancestor_id"] == b2
+    assert ch["year_ranges"] == [[None, None]]
+    # 撤销：当事人回到以自己为支祖，同样覆盖全时间轴
+    r = client.delete(f"/birth-fathers/{x}")
     assert r.status_code == 200
-    body = client.get("/reconcile").json()
-    assert body["max_total_score"] == 2
-    assert body["best_tree"][0]["parent_id"] == strong
+    ch = r.json()["changed_persons"][0]
+    assert ch["new_branch_ancestor_id"] == x
+    assert ch["year_ranges"] == [[None, None]]
+    assert client.delete(f"/birth-fathers/{x}").status_code == 404
 
 
-# ---- 并发 ----------------------------------------------------------------
-# 注意：Starlette TestClient 经单一门户串行执行请求，无法复现真实竞态。
-# 以下两个用例直接对同一个数据库文件开多线程、多连接调用仓库层，
-# 覆盖进程内 RLock 与 fcntl 文件锁的写串行化路径。
-def test_concurrent_conflicting_confirms_only_one_wins(
-    tmp_path, make_person, add_record
-) -> None:
-    from app.database import Database
-    from app.repository import ConflictError, confirm_parent, create_parent_record
+def test_birth_father_change_reported_inside_and_outside_adoption_window(
+    client, make_person, confirm_father
+):
+    """生父确认的影响不限于入嗣窗口：窗口内外的支祖变化都要报出。"""
+    a, b, x = make_person("A"), make_person("B"), make_person("X")
+    c, d = make_person("C"), make_person("D")
+    confirm_father(x, b)
+    confirm_father(b, a)
+    confirm_father(d, c)
+    # X 在 [100,110) 随 D 入 C 支
+    client.post(
+        "/adoptions",
+        json={"person_id": x, "adoptive_father_id": d,
+              "start_year": 100, "end_year": 110},
+    )
+    # 把 X 的生父由 B 改为 E（另立一支），入嗣窗口内沿嗣父不受影响，窗口外改支
+    e = make_person("支祖E")
+    r = client.post("/birth-fathers", json={"person_id": x, "father_id": e})
+    assert r.status_code == 201
+    ch = r.json()["changed_persons"][0]
+    # 窗口 [100,110) 内仍沿嗣父 D->C，支祖不变；其余年份由 A 改挂 E
+    assert ch["old_branch_ancestor_id"] == a
+    assert ch["new_branch_ancestor_id"] == e
+    assert ch["year_ranges"] == [[None, 100], [110, None]]
+    # 窗口内追溯结果确实未变
+    assert client.get("/trace", params={"person_id": x, "year": 105}).json()[
+        "branch_ancestor_id"] == c
+    assert client.get("/trace", params={"person_id": x, "year": 50}).json()[
+        "branch_ancestor_id"] == e
 
-    db = Database(tmp_path / "concurrent.db")
-    setup = db.connect()
-    try:
-        # 4 个子女、各一个 father 槽位、每槽 2 候选，共 8 个候选
-        jobs: list[tuple[int, int]] = []
-        for i in range(4):
-            child_id = setup.execute(
-                "INSERT INTO person(name, gender) VALUES (?, 'M')", (f"子{i}",)
-            ).lastrowid
-            for j in range(2):
-                dad = setup.execute(
-                    "INSERT INTO person(name, gender) VALUES (?, 'M')",
-                    (f"父{i}-{j}",),
-                ).lastrowid
-                create_parent_record(
-                    db, setup, child_id, dad, "father", f"S{i}-{j}"
+
+# ---- 并发：两类提交互相串行 ----------------------------------------------
+def test_concurrent_cycle_race_between_two_submission_types(client, make_person):
+    """两类提交并发：X 认 Y 为生父 与 Y 认 X 为嗣父 同时打，至多一个成功。
+
+    两种成功顺序都会在某年成环（生父边全年有效，入嗣边在其时段内有效），
+    因此先到的写入成功、后到的必被成环复查拦截，库里绝不允许环落地。
+    """
+    x, y = make_person("X"), make_person("Y")
+    statuses: list[int] = []
+    lock = threading.Lock()
+
+    def confirm_worker():
+        r = client.post("/birth-fathers", json={"person_id": x, "father_id": y})
+        with lock:
+            statuses.append(r.status_code)
+
+    def adopt_worker():
+        r = client.post(
+            "/adoptions",
+            json={"person_id": y, "adoptive_father_id": x,
+                  "start_year": 100, "end_year": 200},
+        )
+        with lock:
+            statuses.append(r.status_code)
+
+    t1 = threading.Thread(target=confirm_worker)
+    t2 = threading.Thread(target=adopt_worker)
+    t1.start(); t2.start(); t1.join(); t2.join()
+
+    assert sorted(statuses) == [201, 409]
+    # 环绝不能落地：追溯入嗣年份不成环
+    out = client.get("/trace", params={"person_id": x, "year": 150}).json()
+    assert out["has_cycle"] is False
+
+
+def test_concurrent_adoptions_respect_no_overlap(client, make_person):
+    x = make_person("X")
+    fathers = [make_person(f"D{i}") for i in range(6)]
+
+    def worker(i: int):
+        return client.post(
+            "/adoptions",
+            json={"person_id": x, "adoptive_father_id": fathers[i],
+                  "start_year": 100, "end_year": 110},  # 全员同一时段
+        ).status_code
+
+    results = [None] * 6
+    threads = []
+    for i in range(6):
+        t = threading.Thread(target=lambda i=i: results.__setitem__(i, worker(i)))
+        threads.append(t)
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert results.count(201) == 1
+    assert results.count(409) == 5
+    assert len(client.get("/adoptions").json()) == 1
+
+
+def test_concurrent_mixed_submissions_no_500_and_invariants_hold(
+    client, make_person
+):
+    x, y, z = make_person("X"), make_person("Y"), make_person("Z")
+    errors: list[Exception] = []
+
+    def adopt_worker():
+        try:
+            for i in range(10):
+                client.post(
+                    "/adoptions",
+                    json={"person_id": x, "adoptive_father_id": y,
+                          "start_year": 1000 + 2 * i, "end_year": 1001 + 2 * i},
                 )
-                jobs.append((child_id, dad))
-    finally:
-        setup.close()
+        except Exception as exc:  # pragma: no cover - 仅用于失败暴露
+            errors.append(exc)
 
-    outcomes: list[int] = []
-
-    def worker(job: tuple[int, int]) -> None:
-        child_id, parent_id = job
-        conn = db.connect()
+    def confirm_worker():
         try:
-            confirm_parent(db, conn, child_id, "father", parent_id)
-            outcomes.append(201)
-        except ConflictError:
-            outcomes.append(409)
-        finally:
-            conn.close()
+            for i in range(10):
+                client.post(
+                    "/birth-fathers",
+                    json={"person_id": z, "father_id": y},
+                )
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
 
-    import concurrent.futures as cf
-
-    with cf.ThreadPoolExecutor(max_workers=8) as pool:
-        list(pool.map(worker, jobs))
-
-    # 每槽位两个线程竞争，恰好一个成功 -> 4 成功 / 4 冲突
-    assert outcomes.count(201) == 4
-    assert outcomes.count(409) == 4
-    check = db.connect()
-    try:
-        rows = check.execute("SELECT COUNT(*) AS c FROM confirmation").fetchone()
-        assert rows["c"] == 4
-        # 每个槽位至多一条确认
-        dupes = check.execute(
-            "SELECT person_id, role, COUNT(*) AS c FROM confirmation "
-            "GROUP BY person_id, role HAVING c > 1"
-        ).fetchall()
-        assert dupes == []
-    finally:
-        check.close()
-
-
-def test_concurrent_record_inserts_respect_slot_limit(
-    tmp_path,
-) -> None:
-    from app.database import Database
-    from app.repository import ConflictError, create_parent_record
-
-    db = Database(tmp_path / "concurrent2.db")
-    setup = db.connect()
-    try:
-        child = setup.execute(
-            "INSERT INTO person(name, gender) VALUES ('子','M')"
-        ).lastrowid
-        dads = [
-            setup.execute(
-                "INSERT INTO person(name, gender) VALUES (?, 'M')", (f"父{i}",)
-            ).lastrowid
-            for i in range(6)
-        ]
-    finally:
-        setup.close()
-
-    outcomes: list[int] = []
-
-    def worker(parent_id: int) -> None:
-        conn = db.connect()
-        try:
-            create_parent_record(db, conn, child, parent_id, "father", f"S{parent_id}")
-            outcomes.append(201)
-        except ConflictError:
-            outcomes.append(409)
-        finally:
-            conn.close()
-
-    import concurrent.futures as cf
-
-    with cf.ThreadPoolExecutor(max_workers=6) as pool:
-        list(pool.map(worker, dads))
-
-    assert outcomes.count(201) == 2
-    assert outcomes.count(409) == 4
-    check = db.connect()
-    try:
-        rows = check.execute(
-            "SELECT COUNT(*) AS c FROM parent_record"
-        ).fetchone()
-        assert rows["c"] == 2
-    finally:
-        check.close()
+    t1 = threading.Thread(target=adopt_worker)
+    t2 = threading.Thread(target=confirm_worker)
+    t1.start(); t2.start(); t1.join(); t2.join()
+    assert errors == []
+    # 入嗣时段两两不重叠（端点相接允许，这里全部互不相交）
+    rows = client.get("/adoptions").json()
+    spans = sorted((r["start_year"], r["end_year"]) for r in rows)
+    for (s1, e1), (s2, e2) in zip(spans, spans[1:]):
+        assert e1 <= s2

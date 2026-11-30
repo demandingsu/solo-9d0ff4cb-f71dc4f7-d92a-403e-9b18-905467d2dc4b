@@ -1,4 +1,4 @@
-"""核谱 FastAPI 应用入口。
+"""族谱入嗣与支祖推溯 FastAPI 应用入口。
 
 启动：uvicorn app.main:app --host 0.0.0.0 --port 8000
 交互文档：http://localhost:8000/docs
@@ -13,39 +13,44 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .database import MAX_CANDIDATES_PER_SLOT, MAX_SLOTS, Database, get_db
+from .database import Database, get_db
 from .repository import (
     ConflictError,
     NotFoundError,
-    confirm_parent,
-    create_parent_record,
+    confirm_birth_father,
+    create_adoption,
     create_person,
-    delete_confirmation,
-    list_confirmations,
+    delete_adoption,
+    delete_birth_father,
+    list_adoptions,
+    list_birth_fathers,
     list_persons,
-    list_records,
-    reconcile,
+    trace_person,
+    update_adoption,
 )
+from .lineage import public_year
 from .schemas import (
-    Confirmation,
-    ConfirmationCreate,
-    ParentRecord,
-    ParentRecordCreate,
+    Adoption,
+    AdoptionCreate,
+    AdoptionUpdate,
+    BirthFather,
+    BirthFatherCreate,
+    BranchChange,
+    MutationResult,
     Person,
     PersonCreate,
-    ReconcileResult,
-    Role,
-    TieAlternative,
-    UsedRecord,
+    TraceResult,
 )
 
 app = FastAPI(
-    title="合编族谱核谱 API",
+    title="族谱入嗣与支祖推溯 API",
     version=__version__,
     description=(
-        "多个家谱对同一人的父母记载可能不同。本 API 分开录入生父/生母候选，"
-        "保留带来源编号的原始记载，求一张保留来源记录最多且不成环的谱；"
-        "编辑确认的关系在重算时强制保留，冲突确认整体退回。"
+        "族谱补改入嗣记载：录入、更正、撤销人物随嗣父入支的记载，以及生父确认。"
+        "年份时段为半开区间 [起年, 止年)（起年算、止年不算），同一人的入嗣时段"
+        "不得重叠；逐代上溯时入嗣期间沿嗣父、其余年份沿已确认生父，上溯的最后"
+        "一人即当年支祖。每次成功写入都返回支祖有变的人、变更前后支祖及同一变化"
+        "连续发生的年份段；任一年形成父系环则整次退回。"
     ),
 )
 
@@ -60,7 +65,7 @@ def _not_found_handler(_request: Request, exc: NotFoundError) -> JSONResponse:
     return JSONResponse(status_code=404, content={"detail": str(exc)})
 
 
-def conn(db: Database = Depends(get_db)) -> sqlite3.Connection:
+def conn(db: Database = Depends(get_db)):
     connection = db.connect()
     try:
         yield connection
@@ -73,16 +78,29 @@ def _row(model_cls, row: sqlite3.Row):
     return model_cls.model_validate(dict(row))
 
 
+def _mutation(action: str, span: tuple[int, int], changes: list[dict],
+              adoption_row: sqlite3.Row | None = None,
+              birth_father_row: sqlite3.Row | None = None) -> MutationResult:
+    return MutationResult(
+        action=action,  # type: ignore[arg-type]
+        affected_span=[public_year(span[0]), public_year(span[1])],
+        adoption=_row(Adoption, adoption_row) if adoption_row is not None else None,
+        birth_father=(
+            _row(BirthFather, birth_father_row)
+            if birth_father_row is not None
+            else None
+        ),
+        changed_persons=[BranchChange.model_validate(c) for c in changes],
+    )
+
+
 @app.get("/", tags=["meta"])
 def root() -> dict[str, Any]:
     return {
-        "service": "genealogy-reconcile",
+        "service": "genealogy-adoption-lineage",
         "version": __version__,
         "docs": "/docs",
-        "limits": {
-            "max_slots": MAX_SLOTS,
-            "max_candidates_per_slot": MAX_CANDIDATES_PER_SLOT,
-        },
+        "interval_rule": "半开 [start_year, end_year)：起年算在内，止年不算",
     }
 
 
@@ -108,177 +126,140 @@ def get_persons(connection: sqlite3.Connection = Depends(conn)) -> list[Person]:
     return [_row(Person, r) for r in list_persons(connection)]
 
 
-# ---- 父母来源记载 --------------------------------------------------------
+# ---- 入嗣记载 ------------------------------------------------------------
 @app.post(
-    "/parent-records",
-    response_model=ParentRecord,
+    "/adoptions",
+    response_model=MutationResult,
     status_code=201,
-    tags=["parent-records"],
+    tags=["adoptions"],
     responses={404: {"model": dict}, 409: {"model": dict}},
 )
-def post_parent_record(
-    payload: ParentRecordCreate,
+def post_adoption(
+    payload: AdoptionCreate,
     db: Database = Depends(get_db),
     connection: sqlite3.Connection = Depends(conn),
-) -> ParentRecord:
-    row = create_parent_record(
+) -> MutationResult:
+    row, changes, span = create_adoption(
         db,
         connection,
         person_id=payload.person_id,
-        parent_id=payload.parent_id,
-        role=payload.role,
-        source_code=payload.source_code,
+        adoptive_father_id=payload.adoptive_father_id,
+        start_year=payload.start_year,
+        end_year=payload.end_year,
+        note=payload.note,
     )
-    return _row(ParentRecord, row)
+    return _mutation("adoption_create", span, changes, row)
 
 
 @app.get(
-    "/parent-records", response_model=list[ParentRecord], tags=["parent-records"]
+    "/adoptions", response_model=list[Adoption], tags=["adoptions"]
 )
-def get_parent_records(
-    connection: sqlite3.Connection = Depends(conn),
-) -> list[ParentRecord]:
-    return [_row(ParentRecord, r) for r in list_records(connection)]
+def get_adoptions(connection: sqlite3.Connection = Depends(conn)) -> list[Adoption]:
+    return [_row(Adoption, r) for r in list_adoptions(connection)]
 
 
-# ---- 编辑确认 ------------------------------------------------------------
-@app.post(
-    "/confirmations",
-    response_model=Confirmation,
-    status_code=201,
-    tags=["confirmations"],
+@app.patch(
+    "/adoptions/{adoption_id}",
+    response_model=MutationResult,
+    tags=["adoptions"],
     responses={404: {"model": dict}, 409: {"model": dict}},
 )
-def post_confirmation(
-    payload: ConfirmationCreate,
+def patch_adoption(
+    adoption_id: int,
+    payload: AdoptionUpdate,
     db: Database = Depends(get_db),
     connection: sqlite3.Connection = Depends(conn),
-) -> Confirmation:
-    row = confirm_parent(
+) -> MutationResult:
+    row, changes, span = update_adoption(
         db,
         connection,
-        person_id=payload.person_id,
-        role=payload.role,
-        parent_id=payload.parent_id,
+        adoption_id=adoption_id,
+        adoptive_father_id=payload.adoptive_father_id,
+        start_year=payload.start_year,
+        end_year=payload.end_year,
+        note=payload.note,
     )
-    return _row(Confirmation, row)
-
-
-@app.get(
-    "/confirmations", response_model=list[Confirmation], tags=["confirmations"]
-)
-def get_confirmations(
-    connection: sqlite3.Connection = Depends(conn),
-) -> list[Confirmation]:
-    return [_row(Confirmation, r) for r in list_confirmations(connection)]
+    return _mutation("adoption_update", span, changes, row)
 
 
 @app.delete(
-    "/confirmations/{person_id}/{role}",
-    status_code=200,
-    tags=["confirmations"],
+    "/adoptions/{adoption_id}",
+    response_model=MutationResult,
+    tags=["adoptions"],
     responses={404: {"model": dict}},
 )
-def remove_confirmation(
-    person_id: int,
-    role: Role,
+def remove_adoption(
+    adoption_id: int,
     db: Database = Depends(get_db),
     connection: sqlite3.Connection = Depends(conn),
-) -> dict[str, str]:
-    delete_confirmation(db, connection, person_id, role)
-    return {"detail": "确认已撤销，下次核谱不再强制保留该关系"}
+) -> MutationResult:
+    changes, span = delete_adoption(db, connection, adoption_id)
+    return _mutation("adoption_revoke", span, changes, None)
 
 
-# ---- 核谱 ----------------------------------------------------------------
-@app.get(
-    "/reconcile", response_model=ReconcileResult, tags=["reconcile"]
+# ---- 生父确认 ------------------------------------------------------------
+@app.post(
+    "/birth-fathers",
+    response_model=MutationResult,
+    status_code=201,
+    tags=["birth-fathers"],
+    responses={404: {"model": dict}, 409: {"model": dict}},
 )
-def get_reconcile(
+def post_birth_father(
+    payload: BirthFatherCreate,
+    db: Database = Depends(get_db),
     connection: sqlite3.Connection = Depends(conn),
-) -> ReconcileResult:
-    result, slots = reconcile(connection)
+) -> MutationResult:
+    row, changes, span, _idempotent = confirm_birth_father(
+        db,
+        connection,
+        person_id=payload.person_id,
+        father_id=payload.father_id,
+    )
+    return _mutation("birth_father_confirm", span, changes, None, row)
 
-    if not result.feasible:
-        return ReconcileResult(
-            feasible=False,
-            max_total_score=0,
-            retained_record_count=0,
-            best_tree=[],
-            used_record_ids=[],
-            tie_slots=[],
-            confirmed_edges=[],
-            slot_count=len(slots),
-            max_slots=MAX_SLOTS,
-            max_candidates_per_slot=MAX_CANDIDATES_PER_SLOT,
-        )
 
-    confirmed_keys = {
-        (s.person_id, s.role)
-        for s in slots
-        if s.confirmed_parent_id is not None
-    }
+@app.get(
+    "/birth-fathers", response_model=list[BirthFather], tags=["birth-fathers"]
+)
+def get_birth_fathers(
+    connection: sqlite3.Connection = Depends(conn),
+) -> list[BirthFather]:
+    return [_row(BirthFather, r) for r in list_birth_fathers(connection)]
 
-    best_tree: list[UsedRecord] = []
-    used_record_ids: list[int] = []
-    for slot, cand in zip(slots, result.choices):
-        if cand is None:
-            continue
-        best_tree.append(
-            UsedRecord(
-                slot=slot.key,
-                parent_id=cand.parent_id,
-                record_ids=list(cand.record_ids),
-                source_codes=list(cand.source_codes),
-                score=cand.score,
-                confirmed=slot.key in confirmed_keys,
-            )
-        )
-        used_record_ids.extend(cand.record_ids)
 
-    tie_slots: list[TieAlternative] = []
-    for slot, parent_set in zip(slots, result.tie_parent_sets):
-        # 所有最优解在该槽位选择一致（且非留空）时无分歧，跳过
-        non_empty = sorted(p for p in parent_set if p is not None)
-        if len(parent_set) == 1 and None not in parent_set:
-            continue
-        tie_slots.append(
-            TieAlternative(
-                slot=slot.key,
-                options=non_empty,
-                can_leave_empty=None in parent_set,
-            )
-        )
+@app.delete(
+    "/birth-fathers/{person_id}",
+    response_model=MutationResult,
+    tags=["birth-fathers"],
+    responses={404: {"model": dict}},
+)
+def remove_birth_father(
+    person_id: int,
+    db: Database = Depends(get_db),
+    connection: sqlite3.Connection = Depends(conn),
+) -> MutationResult:
+    changes, span = delete_birth_father(db, connection, person_id)
+    return _mutation("birth_father_revoke", span, changes, None)
 
-    confirmed_edges: list[UsedRecord] = []
-    for slot in slots:
-        if slot.confirmed_parent_id is None:
-            continue
-        cand = next(
-            (c for c in slot.candidates if c.parent_id == slot.confirmed_parent_id),
-            None,
-        )
-        if cand is None:
-            continue
-        confirmed_edges.append(
-            UsedRecord(
-                slot=slot.key,
-                parent_id=cand.parent_id,
-                record_ids=list(cand.record_ids),
-                source_codes=list(cand.source_codes),
-                score=cand.score,
-                confirmed=True,
-            )
-        )
 
-    return ReconcileResult(
-        feasible=True,
-        max_total_score=result.max_total_score,
-        retained_record_count=len(used_record_ids),
-        best_tree=best_tree,
-        used_record_ids=sorted(used_record_ids),
-        tie_slots=tie_slots,
-        confirmed_edges=confirmed_edges,
-        slot_count=len(slots),
-        max_slots=MAX_SLOTS,
-        max_candidates_per_slot=MAX_CANDIDATES_PER_SLOT,
+# ---- 支祖推溯（只读）-----------------------------------------------------
+@app.get(
+    "/trace",
+    response_model=TraceResult,
+    tags=["trace"],
+    responses={404: {"model": dict}},
+)
+def get_trace(
+    person_id: int,
+    year: int,
+    connection: sqlite3.Connection = Depends(conn),
+) -> TraceResult:
+    ancestor, path, has_cycle = trace_person(connection, person_id, year)
+    return TraceResult(
+        person_id=person_id,
+        year=year,
+        branch_ancestor_id=ancestor,
+        path=path,
+        has_cycle=has_cycle,
     )
